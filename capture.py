@@ -11,10 +11,14 @@ Two retention modes share the same trigger semantics:
   pointer and the confirmed acquisition progress.
 """
 from contextlib import closing, contextmanager
+import array
 import os
 import re
 import sqlite3
 import struct
+import sys
+import tempfile
+import zlib
 
 LIMIT = 2**63 - 1
 MIN_CAPACITY = 8
@@ -30,6 +34,19 @@ _RING_PREFIX = '-ring-'
 _RING_TMP_SUFFIX = '.tmp'
 _STAMP_EMPTY = 2**64 - 1
 _STAMP = struct.Struct('<Q')
+
+ARCHIVE_MAGIC = b'WXG1'
+ARCHIVE_ROWS_MIN = 2
+ARCHIVE_ROWS_MAX = 64
+ARCHIVE_MAX_WINDOWS = 2048
+ARCHIVE_SIDE = 512
+ARCHIVE_WINDOW = 2 * ARCHIVE_SIDE + 1
+ARCHIVE_BODY = 2 * ARCHIVE_WINDOW
+ARCHIVE_NAME = 40
+ARCHIVE_HEADER = struct.Struct('<4sBB')
+ARCHIVE_ENTRY = struct.Struct('<40sQ')
+ARCHIVE_U32 = struct.Struct('<I')
+ARCHIVE_ENTRY_BYTES = ARCHIVE_NAME + 8
 
 
 def _validate_sample(seq, value):
@@ -94,6 +111,27 @@ def _build_ring(capacity, next_seq, retained):
         _STAMP.pack_into(raw, stamps_offset + index * _STAMP.size, seq)
         struct.pack_into('<h', raw, values_offset + index * 2, value)
     return bytes(raw)
+
+
+def _write_all_at_least(sink, data):
+    """Deliver all of ``data`` through ``sink.write``, honouring short writes.
+
+    The payload is snapshotted into an immutable ``bytes`` once, so a sink
+    that retains what it was handed never observes a buffer reused by the
+    next record.  Retries slice a memoryview of that snapshot, keeping a sink
+    that accepts only a few bytes at a time linear rather than quadratic.
+    """
+    payload = memoryview(bytes(data))
+    while payload:
+        accepted = sink.write(payload)
+        if type(accepted) is not int or accepted <= 0 or accepted > len(payload):
+            raise ValueError('sink refused bytes')
+        payload = payload[accepted:]
+
+
+def _write_record(sink, body):
+    _write_all_at_least(sink, body)
+    _write_all_at_least(sink, ARCHIVE_U32.pack(zlib.crc32(body) & 0xffffffff))
 
 
 class Recorder:
@@ -299,6 +337,80 @@ class Recorder:
         # Keep the small ring snapshot; each window tuple is materialized lazily.
         yield _ManyRows(names, specs, ring)
 
+    # ----------------------------------------------------------------- archive
+    def archive(self, names, rows, sink):
+        """Stream an independent redundant volume of complete trigger windows.
+
+        ``names`` are resolved and frozen exactly like ``capture_many``: the
+        requested order is preserved, unknown names raise ``KeyError`` and bad
+        shape/duplicate/name arguments raise ``ValueError`` before a single
+        byte is written.  Every window must be centred on its trigger point
+        with 512 samples on each side and must be fully retained.
+
+        ``sink.write(data)`` must return a positive count of bytes accepted; a
+        short write is retried with the remainder.  The ring snapshot is taken
+        before anything is written, so the capture side may keep feeding,
+        retire names and reuse them while a delivery stalls; this volume is
+        unaffected.
+        """
+        if not self.bounded:
+            raise RuntimeError('archive requires a bounded recorder')
+        if not isinstance(names, (list, tuple)) or not (
+                1 <= len(names) <= ARCHIVE_MAX_WINDOWS):
+            raise ValueError('archive expects 1 to %d names' % ARCHIVE_MAX_WINDOWS)
+        if any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
+            raise ValueError('archive names must be distinct strings')
+        if type(rows) is not int or not (ARCHIVE_ROWS_MIN <= rows <= ARCHIVE_ROWS_MAX):
+            raise ValueError('archive rows out of range')
+        if len(names) % rows:
+            raise ValueError('archive rectangle is not filled')
+        columns = len(names) // rows
+        if not (ARCHIVE_ROWS_MIN <= columns <= ARCHIVE_ROWS_MAX):
+            raise ValueError('archive columns out of range')
+        with closing(self._connect()) as db:
+            db.execute('BEGIN')
+            specs = dict((name, tuple(spec)) for name, *spec
+                         in db.execute('SELECT name,pivot,pre,post FROM triggers'))
+            _, ring = self._load_ring(db)
+        for name in names:
+            if name not in specs:
+                raise KeyError(name)
+        # Validate every window before emitting the first byte.
+        for name in names:
+            pivot, pre, post = specs[name]
+            if pre != ARCHIVE_SIDE or post != ARCHIVE_SIDE:
+                raise ValueError('archive windows must span 512 on each side')
+            for seq in range(pivot - ARCHIVE_SIDE, pivot + ARCHIVE_SIDE + 1):
+                if not ring.has(seq):
+                    raise ValueError('archive window is not fully captured')
+
+        header = bytearray(ARCHIVE_HEADER.size)
+        ARCHIVE_HEADER.pack_into(header, 0, ARCHIVE_MAGIC, rows, columns)
+        for name in names:
+            header += ARCHIVE_ENTRY.pack(name.encode('ascii').ljust(ARCHIVE_NAME, b'\0'),
+                                         specs[name][0])
+        header += ARCHIVE_U32.pack(zlib.crc32(header) & 0xffffffff)
+        _write_all_at_least(sink, header)
+
+        row_checks = [0] * rows
+        col_checks = [0] * columns
+        body = bytearray(ARCHIVE_BODY)
+        for index, name in enumerate(names):
+            pivot = specs[name][0]
+            # The snapshot is frozen, so re-reading cannot observe new feeds.
+            for offset, seq in enumerate(range(pivot - ARCHIVE_SIDE,
+                                               pivot + ARCHIVE_SIDE + 1)):
+                struct.pack_into('<h', body, offset * 2, ring.get(seq))
+            value = int.from_bytes(body, 'little')
+            row_checks[index // columns] ^= value
+            col_checks[index % columns] ^= value
+            _write_record(sink, body)
+        for vector in row_checks:
+            _write_record(sink, vector.to_bytes(ARCHIVE_BODY, 'little'))
+        for vector in col_checks:
+            _write_record(sink, vector.to_bytes(ARCHIVE_BODY, 'little'))
+        return len(names)
+
 
 class _ManyRows:
     """Iterator over the frozen prefixes resolved when capture_many entered."""
@@ -473,3 +585,312 @@ class BoundedEditor:
             new_name = self.ring_name
         self.db.execute("UPDATE meta SET value=? WHERE key='next_seq'", (str(new_next_seq),))
         return new_name if new_name != self.ring_name else None
+
+
+# ------------------------------------------------------------------ archives
+def open_archive(source):
+    """Open a WXG1 volume whose ``source.read(n)`` may return short chunks."""
+    archive = Archive(source)
+    archive._parse()
+    return archive
+
+
+def _to_array(body):
+    wave = array.array('h')
+    wave.frombytes(body)
+    if sys.byteorder != 'little':
+        wave.byteswap()
+    return wave
+
+
+def _reduce_line(basis, slot, missing, fixed, axis, count, columns):
+    """Fold one trusted check line into the GF(2) basis of lost cells.
+
+    ``missing`` is the trusted check XOR every known wave of its line, so it
+    equals the XOR of that line's lost waves.  Its coefficient mask is those
+    lost cells, read from ``slot``.  An empty mask with a nonzero residual
+    means two trusted records contradict each other.
+    """
+    mask = 0
+    if axis == 0:
+        start = fixed * columns
+        for index in range(start, start + columns):
+            bit = slot.get(index)
+            if bit is not None:
+                mask |= 1 << bit
+    else:
+        for index in range(fixed, count, columns):
+            bit = slot.get(index)
+            if bit is not None:
+                mask |= 1 << bit
+    while mask:
+        pivot = mask.bit_length() - 1
+        entry = basis.get(pivot)
+        if entry is None:
+            basis[pivot] = (mask, missing)
+            return
+        mask ^= entry[0]
+        missing ^= entry[1]
+    if missing:
+        raise ValueError('archive')
+
+
+class Archive:
+    """Reader for one independent redundant WXG1 volume.
+
+    Opening checks the magic, rectangle, every directory entry and the header
+    CRC, then reads each record exactly once.  A record whose CRC differs is
+    wholly lost; every other record is trusted.  Truncation and trailing bytes
+    reject the volume.
+
+    Trusted wave bodies are spooled to an anonymous temporary file, so the
+    retained heap holds only the (at most 128) check equations.  A lost cell
+    is recovered only from the volume's own checks: each trusted row or column
+    check contributes a GF(2) equation over the lost cells, and a wave is
+    determined exactly when its unit vector reduces to zero against that
+    basis.  Overlapping sample coordinates are never treated as evidence.
+    """
+
+    def __init__(self, source):
+        self._source = source
+        self._spool = None
+        self._count = 0
+        self._rows = 0
+        self._columns = 0
+        self._pivots = ()
+        self._present = ()
+        self._slot = {}
+        self._basis = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self._close()
+        return False
+
+    def _close(self):
+        spool, self._spool = self._spool, None
+        if spool is not None:
+            spool.close()
+
+    def __del__(self):
+        try:
+            self._close()
+        except Exception:
+            pass
+
+    # --------------------------------------------------------------- opening
+    @staticmethod
+    def _read_exact(source, count):
+        chunks = []
+        remaining = count
+        while remaining:
+            chunk = source.read(remaining)
+            if not chunk:
+                raise ValueError('archive')
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+
+    def _parse(self):
+        source = self._source
+        head = self._read_exact(source, ARCHIVE_HEADER.size)
+        magic, rows, columns = ARCHIVE_HEADER.unpack(head)
+        if magic != ARCHIVE_MAGIC:
+            raise ValueError('archive')
+        if not (ARCHIVE_ROWS_MIN <= rows <= ARCHIVE_ROWS_MAX
+                and ARCHIVE_ROWS_MIN <= columns <= ARCHIVE_ROWS_MAX):
+            raise ValueError('archive')
+        count = rows * columns
+        directory = self._read_exact(source, count * ARCHIVE_ENTRY_BYTES)
+        if struct.unpack_from('<I', self._read_exact(source, 4), 0)[0] != (
+                zlib.crc32(head + directory) & 0xffffffff):
+            raise ValueError('archive')
+        pivots = array.array('Q')
+        seen = set()
+        entry = ARCHIVE_ENTRY
+        for index in range(count):
+            raw, pivot = entry.unpack_from(directory, index * ARCHIVE_ENTRY_BYTES)
+            name = raw.rstrip(b'\0')
+            if not name or b'\0' in name or name in seen:
+                raise ValueError('archive')
+            if not NAME_RE.fullmatch(name.decode('ascii', 'replace')):
+                raise ValueError('archive')
+            if not ARCHIVE_SIDE <= pivot <= LIMIT - ARCHIVE_SIDE:
+                raise ValueError('archive')
+            seen.add(name)
+            pivots.append(pivot)
+        del directory, seen
+
+        # Wave bodies go to disk as they stream past; a lost body's slot is
+        # simply never trusted again.
+        spool = tempfile.TemporaryFile(buffering=0)
+        present = bytearray(count)
+        slot = {}
+        row_known = [0] * rows
+        col_known = [0] * columns
+        basis = {}
+        size = ARCHIVE_BODY + 4
+        try:
+            for position in range(count + rows + columns):
+                raw = self._read_exact(source, size)
+                body = raw[:ARCHIVE_BODY]
+                valid = struct.unpack_from('<I', raw, ARCHIVE_BODY)[0] == (
+                    zlib.crc32(body) & 0xffffffff)
+                if position < count:
+                    spool.write(body)
+                    if not valid:
+                        slot[position] = len(slot)
+                        continue
+                    present[position] = 1
+                    value = int.from_bytes(body, 'little')
+                    row, column = divmod(position, columns)
+                    row_known[row] ^= value
+                    col_known[column] ^= value
+                elif valid and position < count + rows:
+                    fixed = position - count
+                    _reduce_line(basis, slot, int.from_bytes(body, 'little')
+                                 ^ row_known[fixed], fixed, 0, count, columns)
+                elif valid:
+                    fixed = position - count - rows
+                    _reduce_line(basis, slot, int.from_bytes(body, 'little')
+                                 ^ col_known[fixed], fixed, 1, count, columns)
+            # The declared record area is the whole volume; nothing may follow.
+            if source.read(1) not in (b'', b''):
+                raise ValueError('archive')
+        except BaseException:
+            spool.close()
+            raise
+        self._spool = spool
+        self._count, self._rows, self._columns = count, rows, columns
+        self._pivots = pivots
+        self._present = bytes(present)
+        self._slot = slot
+        self._basis = basis
+
+    # --------------------------------------------------------------- reading
+    def _body(self, index):
+        if not self._present[index]:
+            return None
+        self._spool.seek(index * ARCHIVE_BODY)
+        return self._spool.read(ARCHIVE_BODY)
+
+    def _wave(self, index):
+        """Trusted or uniquely determined ``array('h')`` for a wave, or None."""
+        body = self._body(index)
+        if body is not None:
+            return _to_array(body)
+        bit = self._slot.get(index)
+        if bit is None:
+            return None
+        mask = 1 << bit
+        solved = 0
+        while mask:
+            pivot = mask.bit_length() - 1
+            entry = self._basis.get(pivot)
+            if entry is None:
+                return None  # the checks do not pin this cell down
+            mask ^= entry[0]
+            solved ^= entry[1]
+        return _to_array(solved.to_bytes(ARCHIVE_BODY, 'little'))
+
+    def wave(self, index):
+        if type(index) is not int or not 0 <= index < self._count:
+            raise IndexError(index)
+        wave = self._wave(index)
+        return None if wave is None else tuple(wave)
+
+    # ------------------------------------------------------------- selection
+    def stack(self, weights, k):
+        try:
+            weights = list(weights)
+        except TypeError:
+            raise ValueError('selection') from None
+        if (len(weights) != self._count
+                or any(type(weight) is not int or not 1 <= weight <= 65535
+                       for weight in weights)):
+            raise ValueError('selection')
+        if type(k) is not int or not (1 <= k <= 31) or k % 2 == 0:
+            raise ValueError('selection')
+        order = [index for index in range(self._count)
+                 if self._wave(index) is not None]
+        order.sort(key=lambda index: (self._pivots[index], index))
+        chosen = _choose(order, self._pivots, weights, k)
+        if chosen is None:
+            raise ValueError('selection')
+        return tuple(chosen), _median(chosen, self._wave, k)
+
+
+def _choose(order, pivots, weights, k):
+    """Indices of ``k`` pairwise non-overlapping eligible windows.
+
+    Maximises total weight; ties go to the lexicographically smallest sorted
+    index tuple.  ``order`` is sorted by trigger point.  Two windows overlap
+    iff their triggers are within 1024 samples.
+    """
+    total = len(order)
+    if k > total:
+        return None
+    ordered_pivots = [pivots[index] for index in order]
+    next_free = [total] * total
+    position = 0
+    for index in range(total):
+        if position < index + 1:
+            position = index + 1
+        while (position < total
+               and ordered_pivots[position] <= ordered_pivots[index] + 1024):
+            position += 1
+        next_free[index] = position
+    # best[count][index]: greatest weight of ``count`` windows in index..end.
+    best = [array.array('i', [-1]) * (total + 1) for _ in range(k + 1)]
+    for index in range(total + 1):
+        best[0][index] = 0
+    for count in range(1, k + 1):
+        row = best[count]
+        lower = best[count - 1]
+        for index in range(total - 1, -1, -1):
+            skip = row[index + 1]
+            further = lower[next_free[index]]
+            if further >= 0:
+                take = further + weights[order[index]]
+                row[index] = take if take > skip else skip
+            else:
+                row[index] = skip
+    if best[k][0] < 0:
+        return None
+    # Reconstruct the lexicographically smallest index tuple in trigger order.
+    chosen = []
+    start = 0
+    target = best[k][0]
+    for remaining in range(k, 0, -1):
+        chosen_index = None
+        chosen_position = None
+        for position in range(start, total):
+            further = best[remaining - 1][next_free[position]]
+            if (further >= 0
+                    and further + weights[order[position]] == target):
+                index = order[position]
+                if chosen_index is None or index < chosen_index:
+                    chosen_index = index
+                    chosen_position = position
+        if chosen_position is None:
+            return None
+        chosen.append(chosen_index)
+        target -= weights[chosen_index]
+        start = next_free[chosen_position]
+    return tuple(chosen)
+
+
+def _median(chosen, wave, k):
+    """Align waves at their triggers and take per-position medians."""
+    waves = [wave(index) for index in chosen]
+    result = array.array('h', bytes(ARCHIVE_BODY))
+    column = []
+    for offset in range(ARCHIVE_WINDOW):
+        column.clear()
+        for samples in waves:
+            column.append(samples[offset])
+        column.sort()
+        result[offset] = column[k // 2]
+    return tuple(result)

@@ -38,6 +38,37 @@ argument keeps it, and passing a different value raises `ValueError`.
   reader can still see no longer count against the quota and cannot back a new
   window.
 
+## Redundant archives
+
+`recorder.archive(names, rows, sink)` streams an independent WXG1 volume of
+complete windows (each 512 samples before and after its trigger, fully
+retained). `names` follow `capture_many`'s ordering and validation: 1–2048
+distinct names, unknown ones raise `KeyError`, and a bad rectangle or a window
+that is not exactly ±512 and fully captured raises `ValueError`. All checks
+run before the first byte, so a rejected call writes nothing; `sink` only
+needs `write(data)` returning the positive number of bytes it accepted. The
+ring snapshot and every needed window are captured before delivery starts, so
+the capture side may keep feeding, retire and reuse names while a delivery
+stalls without changing the volume.
+
+`capture.open_archive(source)` opens such a volume from a `read(n)` that may
+return short chunks; the object supports `with`. A bad header, truncation,
+trailing bytes or trusted records that contradict each other raise
+`ValueError('archive')`; source errors propagate unchanged. A record with a
+wrong CRC is treated as wholly lost while other records remain trusted.
+`volume.wave(i)` returns the row-major window's sample tuple, or `None` when
+the trusted records cannot uniquely determine it. Recovery uses only the
+volume's row/column XOR relations, never the fact that windows may overlap in
+sample coordinates.
+
+`volume.stack(weights, k)` takes one integer weight (1–65535) per window and
+an odd `k` from 1 to 31. It chooses exactly `k` usable windows that share no
+sample coordinate, maximising total weight and breaking ties by the
+lexicographically smallest trigger-ordered index tuple, then returns that
+tuple and the per-position median of the trigger-aligned windows. No valid
+selection raises `ValueError('selection')` and leaves the volume usable.
+WXG1 multibyte fields are little endian; CRCs match `zlib.crc32`.
+
 Python 3.11 with SQLite. The synthetic demo interrupts a process during a write, then completes two overlapping windows after reopening the store.
 
 ```sh
